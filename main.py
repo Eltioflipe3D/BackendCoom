@@ -1,20 +1,23 @@
 import os
 from datetime import datetime
 import bcrypt
-from dotenv import load_dotenv
+from dotenv import load_dotenv, find_dotenv
 
-import pymongo
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 import uvicorn
 from fastapi import FastAPI, UploadFile, Form, Depends, HTTPException, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, EmailStr
-from bson.objectid import ObjectId
 
 import jwt
 
 
 # Load environment variables first
+#.env.local is where the real keys live (git ignores it), .env is just the empty template
+load_dotenv(find_dotenv(".env.local"))
 load_dotenv()
 
 #CONSTANTS
@@ -34,8 +37,58 @@ class loginUser(BaseModel):
 
 #connect stuff
 
-client = pymongo.MongoClient(os.getenv("MONGODB_URI"))
-db = client[os.getenv("DB_NAME")]
+#aiven only allows 20 connections, so max 10 to leave some free
+pool = ConnectionPool(
+    os.getenv("DATABASE_URL"),
+    min_size=1,
+    max_size=10,
+    kwargs={"row_factory": dict_row},
+    check=ConnectionPool.check_connection,
+    open=True,
+)
+
+#each user is a JSON document, so /me/updatefield can still add any field it wants
+with pool.connection() as conn:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+            data JSONB NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS rankings (
+            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            username TEXT NOT NULL,
+            "bestTime" BIGINT NOT NULL,
+            difficulty TEXT NOT NULL
+        )
+    """)
+
+
+#these give back the user as a dict (or None)
+def findUserById(userId: str):
+    with pool.connection() as conn:
+        row = conn.execute("SELECT id, data FROM users WHERE id = %s", (userId,)).fetchone()
+    return {**row["data"], "_id": row["id"]} if row else None
+
+def findUserByName(username: str):
+    with pool.connection() as conn:
+        row = conn.execute("SELECT id, data FROM users WHERE data->>'username' = %s", (username,)).fetchone()
+    return {**row["data"], "_id": row["id"]} if row else None
+
+#sets one field, creates it if it doesnt exist ("a.b" goes inside a, like mongo did)
+def setUserField(userId: str, fieldName: str, fieldValue: str):
+    path = fieldName.split(".")
+    with pool.connection() as conn:
+        for i in range(1, len(path)):
+            conn.execute(
+                "UPDATE users SET data = jsonb_set(data, %s::text[], '{}') WHERE id = %s AND data #> %s::text[] IS NULL",
+                (path[:i], userId, path[:i]),
+            )
+        conn.execute(
+            "UPDATE users SET data = jsonb_set(data, %s::text[], %s) WHERE id = %s",
+            (path, Jsonb(fieldValue), userId),
+        )
 
 #makes the beatiful beatiful app
 coom = FastAPI()
@@ -64,7 +117,7 @@ def getCurrentUser(creds: HTTPAuthorizationCredentials = Depends(bearer)):
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="invalid or expired token")
 
-    user = db.users.find_one({"_id": ObjectId(decoded["_id"])})
+    user = findUserById(decoded["_id"])
     if not user:
         raise HTTPException(status_code=401, detail="user not found")
     return user
@@ -76,37 +129,37 @@ def getCurrentUser(creds: HTTPAuthorizationCredentials = Depends(bearer)):
 @coom.post("/register")
 def register(user: User):
 
-    userExists = db.users.find_one({"username": user.username})
+    userExists = findUserByName(user.username)
 
     if userExists:
         return {"message": "user already exists"}
     else:
-        db.users.insert_one(
-            {
-                "username": user.username,
-                "email": user.email,
-                "password": hashPassword(user.password),
+        newUser = {
+            "username": user.username,
+            "email": user.email,
+            "password": hashPassword(user.password).decode(),
 
-                #Various stats and stuff, add here for greatness
+            #Various stats and stuff, add here for greatness
 
-                "winCount": 0,
-                "monsterKills": 0,
-                "bossKills": 0,
-                "collectablesFound": [],
-                "bestTime": 0,
-                "deaths": 0,
-                "dateJoined": datetime.now(),
+            "winCount": 0,
+            "monsterKills": 0,
+            "bossKills": 0,
+            "collectablesFound": [],
+            "bestTime": 0,
+            "deaths": 0,
+            "dateJoined": datetime.now().isoformat(),
 
-                #current save file
-                "saveLevel": "",
-                "saveCurrentHealth": 0,
-                "saveMaxHealth": 0,
-                "saveWeapons": [],
-                "saveUpgrades": [],
+            #current save file
+            "saveLevel": "",
+            "saveCurrentHealth": 0,
+            "saveMaxHealth": 0,
+            "saveWeapons": [],
+            "saveUpgrades": [],
 
 
-            }
-        )
+        }
+        with pool.connection() as conn:
+            conn.execute("INSERT INTO users (data) VALUES (%s)", (Jsonb(newUser),))
         return {"message": "user created"}
 
 
@@ -114,10 +167,10 @@ def register(user: User):
 @coom.post("/login")
 def login(user: loginUser):
     token = None
-    dbUser = db.users.find_one({"username": user.username})
+    dbUser = findUserByName(user.username)
 
     if dbUser:
-        if verifyPassword(user.password, dbUser["password"]):
+        if verifyPassword(user.password, dbUser["password"].encode()):
             # Create JWT token
             token = jwt.encode({
                 "_id": str(dbUser["_id"])
@@ -173,7 +226,7 @@ async def changePfp(
     with open(filename, "wb") as f:
         f.write(image)
 
-    db.users.find_one_and_update({"_id": dbUser["_id"]}, {"$set": {"profilePic": filename}})
+    setUserField(dbUser["_id"], "profilePic", filename)
     return {"message": "profile picture updated"}
 
     
@@ -183,7 +236,7 @@ async def changePfp(
 #get an user pfp
 @coom.get("/pfp/{username}")
 async def getPfp(username: str):
-    dbUser = db.users.find_one({"username": username})
+    dbUser = findUserByName(username)
 
     if dbUser and dbUser.get("profilePic") and os.path.exists(dbUser["profilePic"]):
         return FileResponse(dbUser["profilePic"])
@@ -195,7 +248,7 @@ async def getPfp(username: str):
 #Requires token
 @coom.patch("/me/updatefield")
 def updateUserInfo(fieldName: str, fieldValue: str, dbUser: dict = Depends(getCurrentUser)):
-    db.users.find_one_and_update({"_id": dbUser["_id"]}, {"$set": {fieldName: fieldValue}})
+    setUserField(dbUser["_id"], fieldName, fieldValue)
     return {"message": True}
 
 
@@ -205,12 +258,11 @@ def updateUserInfo(fieldName: str, fieldValue: str, dbUser: dict = Depends(getCu
 #Requires token
 #@coom.patch("/me/updatefield")
 #def updateUserInfo(fieldName: str, fieldValue: str, dbUser: dict = Depends(getCurrentUser)):
-    user = db.users.find_one({"_id": dbUser["_id"]})
-    if fieldName in user:
-        db.users.find_one_and_update({"_id": dbUser["_id"]}, {"$set": {fieldName: fieldValue}})
-        return {"message": True}
-    else:
-        return {"message": False}
+#    if fieldName in dbUser:
+#        setUserField(dbUser["_id"], fieldName, fieldValue)
+#        return {"message": True}
+#    else:
+#        return {"message": False}
 
 
 
@@ -218,7 +270,12 @@ def updateUserInfo(fieldName: str, fieldValue: str, dbUser: dict = Depends(getCu
 #time in seconds
 @coom.get("/rankings/{num_rankings}")
 def getRankings(num_rankings: int):
-    rankings = db.rankings.find().sort("bestTime", 1).limit(num_rankings)
+    with pool.connection() as conn:
+        #0 means no limit, same as mongo
+        rankings = conn.execute(
+            'SELECT username, "bestTime", difficulty FROM rankings ORDER BY "bestTime", id LIMIT NULLIF(abs(%s::bigint), 0)',
+            (num_rankings,),
+        ).fetchall()
     rankings_list = []
     for ranking in rankings:
         ranking_dict = {
@@ -235,11 +292,11 @@ def getRankings(num_rankings: int):
 #Requires token
 @coom.post("/rankings")
 def postRanking(time: int, difficulty: str, dbUser: dict = Depends(getCurrentUser)):
-    db.rankings.insert_one({
-        "username": dbUser["username"],
-        "bestTime": time,
-        "difficulty": difficulty,
-    })
+    with pool.connection() as conn:
+        conn.execute(
+            'INSERT INTO rankings (username, "bestTime", difficulty) VALUES (%s, %s, %s)',
+            (dbUser["username"], time, difficulty),
+        )
     return {"message": True}
 
 
