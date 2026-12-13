@@ -71,6 +71,8 @@ Upload or update profile picture.
 {"message": "profile picture updated"}
 ```
 
+Max 10 MB (413 if bigger). Must be a real image: png, jpg, webp, gif or bmp (400 if not). Saved as PNG, 256x256 max.
+
 ### GET /pfp/{username}
 Get a user's profile picture.
 

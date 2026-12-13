@@ -1,3 +1,4 @@
+import io
 import os
 from datetime import datetime
 import bcrypt
@@ -6,10 +7,11 @@ from dotenv import load_dotenv, find_dotenv
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
+from PIL import Image, ImageOps
 import uvicorn
-from fastapi import FastAPI, UploadFile, Form, Depends, HTTPException, Header
+from fastapi import FastAPI, Request, UploadFile, Form, Depends, HTTPException, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, EmailStr
 
 import jwt
@@ -22,6 +24,9 @@ load_dotenv()
 
 #CONSTANTS
 JWT_SECRET = os.getenv("JWT_SECRET")
+MAX_PFP_BYTES = 10 * 1024 * 1024 #10 MB
+MAX_PFP_PIXELS = 50_000_000
+PFP_SIZE = (256, 256)
 
 
 class User(BaseModel):
@@ -63,6 +68,12 @@ with pool.connection() as conn:
             difficulty TEXT NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pfps (
+            user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            image BYTEA NOT NULL
+        )
+    """)
 
 
 #these give back the user as a dict (or None)
@@ -93,6 +104,14 @@ def setUserField(userId: str, fieldName: str, fieldValue: str):
 #makes the beatiful beatiful app
 coom = FastAPI()
 bearer = HTTPBearer()
+
+#cuts giant uploads before reading them (a bit extra for the form stuff around the file)
+@coom.middleware("http")
+async def limitBodySize(request: Request, call_next):
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > MAX_PFP_BYTES + 64 * 1024:
+        return JSONResponse(status_code=413, content={"detail": "file too big"})
+    return await call_next(request)
 
 #hash passwords stuff
 #hashed password all fancy
@@ -204,42 +223,57 @@ def me(dbUser: dict = Depends(getCurrentUser)):
 
 
 
+#makes any image a small png, 400 if its not really an image
+def shrinkPfp(image: bytes) -> bytes:
+    try:
+        with Image.open(io.BytesIO(image), formats=["PNG", "JPEG", "WEBP", "GIF", "BMP"]) as img:
+            if img.width * img.height > MAX_PFP_PIXELS:
+                raise ValueError("too many pixels")
+            small = ImageOps.exif_transpose(img).convert("RGBA")
+    except Exception:
+        raise HTTPException(status_code=400, detail="file is not a valid image")
+
+    small.thumbnail(PFP_SIZE) #keeps the proportions
+    result = io.BytesIO()
+    small.save(result, format="PNG", optimize=True)
+    return result.getvalue()
+
+
 #Change (or set) a user's profile pic
 #Requires token
 @coom.post("/pfp")
-async def changePfp(
+def changePfp(
     file: UploadFile,
     dbUser: dict = Depends(getCurrentUser)
 ):
-    image = await file.read()
+    image = file.file.read(MAX_PFP_BYTES + 1)
+    if len(image) > MAX_PFP_BYTES:
+        raise HTTPException(status_code=413, detail="file too big")
 
-    # Create the profilepics directory if it doesn't exist
-    os.makedirs("profilepics", exist_ok=True)
+    small = shrinkPfp(image)
+    with pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO pfps (user_id, image) VALUES (%s, %s) ON CONFLICT (user_id) DO UPDATE SET image = EXCLUDED.image",
+            (dbUser["_id"], small),
+        )
 
-    # Get file extension from uploaded file
-    filename = os.path.join("profilepics", f"{dbUser['username']}_pfp.png")
-
-    # Remove existing file if it exists
-    if os.path.exists(filename):
-        os.remove(filename)
-
-    with open(filename, "wb") as f:
-        f.write(image)
-
-    setUserField(dbUser["_id"], "profilePic", filename)
+    #just informative for /me, the image itself is in the pfps table
+    setUserField(dbUser["_id"], "profilePic", os.path.join("profilepics", f"{dbUser['username']}_pfp.png"))
     return {"message": "profile picture updated"}
-
-    
-
 
 
 #get an user pfp
+#NEVER read files using profilePic, users can put whatever they want there with updatefield
 @coom.get("/pfp/{username}")
-async def getPfp(username: str):
-    dbUser = findUserByName(username)
+def getPfp(username: str):
+    with pool.connection() as conn:
+        row = conn.execute(
+            "SELECT image FROM pfps JOIN users ON users.id = pfps.user_id WHERE data->>'username' = %s",
+            (username,),
+        ).fetchone()
 
-    if dbUser and dbUser.get("profilePic") and os.path.exists(dbUser["profilePic"]):
-        return FileResponse(dbUser["profilePic"])
+    if row:
+        return Response(content=row["image"], media_type="image/png")
     else:
         return {"message": "user not found or has no pfp"}
 

@@ -6,3 +6,4 @@ python-dotenv>=1.2.2
 email-validator==2.1.1
 python-multipart==0.0.32
 pyjwt==2.15.1
+pillow==13.0.0
