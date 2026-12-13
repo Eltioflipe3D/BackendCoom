@@ -17,8 +17,7 @@ from pydantic import BaseModel, Field, EmailStr
 import jwt
 
 
-# Load environment variables first
-#.env.local is where the real keys live (git ignores it), .env is just the empty template
+# load env vars, which dont get uploaded to git
 load_dotenv(find_dotenv(".env.local"))
 load_dotenv()
 
@@ -101,9 +100,14 @@ def setUserField(userId: str, fieldName: str, fieldValue: str):
             (path, Jsonb(fieldValue), userId),
         )
 
+
+ #-----------------
 #makes the beatiful beatiful app
 coom = FastAPI()
 bearer = HTTPBearer()
+#-----------------
+
+
 
 #cuts giant uploads before reading them (a bit extra for the form stuff around the file)
 @coom.middleware("http")
@@ -224,6 +228,7 @@ def me(dbUser: dict = Depends(getCurrentUser)):
 
 
 #makes any image a small png, 400 if its not really an image
+#yk without this aiven would fill up in like 3 users
 def shrinkPfp(image: bytes) -> bytes:
     try:
         with Image.open(io.BytesIO(image), formats=["PNG", "JPEG", "WEBP", "GIF", "BMP"]) as img:
@@ -239,7 +244,7 @@ def shrinkPfp(image: bytes) -> bytes:
     return result.getvalue()
 
 
-#Change (or set) a user's profile pic
+#Change (or set) a users profile pic
 #Requires token
 @coom.post("/pfp")
 def changePfp(
